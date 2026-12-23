@@ -114,6 +114,35 @@ if err := service.RegisterDynamic(&myDynamicOperation{}); err != nil {
 
 Middleware applies to dynamic handlers as it does to named Operations and receives the undecoded `*nexus.LazyValue` on start.
 
+### Implementing and registering a dynamic Service
+
+> This API is experimental and may change.
+
+A dynamic Service handles requests whose service name is not registered. Create it with `nexus.NewDynamicService()`
+and register named Operations and an optional dynamic Operation handler on it, as on any other Service. Handlers get
+the requested service name through `nexus.ExtractHandlerInfo(ctx).Service`.
+
+```go
+dynamic := nexus.NewDynamicService()
+dynamic.MustRegister(describeOperation)
+if err := dynamic.RegisterDynamic(&myDynamicOperation{}); err != nil {
+	// error handling
+}
+
+registry := nexus.NewServiceRegistry()
+registry.MustRegister(exampleService, dynamic)
+```
+
+Routing rules:
+* A named Service takes precedence. Only unknown service names reach the dynamic Service.
+* An unknown operation in a named Service uses that Service's dynamic Operation handler, or returns `NOT_FOUND`. It
+  does not reach the dynamic Service.
+* In the dynamic Service, named Operations take precedence over its dynamic Operation handler. With neither, the
+  request returns `NOT_FOUND`.
+
+A registry accepts at most one dynamic Service. A registry with only a dynamic Service is valid. Middleware applies
+to the dynamic Service as it does to named Services.
+
 ### Resolve an operation as failed
 
 ```go

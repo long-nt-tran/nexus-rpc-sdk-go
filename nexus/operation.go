@@ -130,6 +130,7 @@ type Service struct {
 
 	operations     map[string]RegisterableOperation
 	dynamicHandler OperationHandler[*LazyValue, any]
+	dynamic        bool
 }
 
 // NewService constructs a [Service].
@@ -138,6 +139,25 @@ func NewService(name string) *Service {
 		Name:       name,
 		operations: make(map[string]RegisterableOperation),
 	}
+}
+
+// NewDynamicService constructs a [Service] with no name that handles requests for service names that have no
+// registered [Service]. Register named operations and an optional dynamic operation handler on it as on any other
+// [Service]. A [ServiceRegistry] accepts at most one dynamic service.
+//
+// NOTE: Experimental
+func NewDynamicService() *Service {
+	return &Service{
+		operations: make(map[string]RegisterableOperation),
+		dynamic:    true,
+	}
+}
+
+// IsDynamic reports whether the service was created with [NewDynamicService].
+//
+// NOTE: Experimental
+func (s *Service) IsDynamic() bool {
+	return s.dynamic
 }
 
 // Register one or more operations.
@@ -230,8 +250,9 @@ type MiddlewareFunc func(ctx context.Context, next OperationHandler[any, any]) (
 
 // A ServiceRegistry registers services and constructs a [Handler] that dispatches operations requests to those services.
 type ServiceRegistry struct {
-	services   map[string]*Service
-	middleware []MiddlewareFunc
+	services       map[string]*Service
+	dynamicService *Service
+	middleware     []MiddlewareFunc
 }
 
 // NewServiceRegistry constructs an empty [ServiceRegistry].
@@ -243,13 +264,23 @@ func NewServiceRegistry() *ServiceRegistry {
 }
 
 // Register one or more service.
-// Returns an error if duplicate operations were registered with the same name or when trying to register a service with
-// no name.
+// Returns an error if duplicate operations were registered with the same name, when trying to register a service with
+// no name, or when trying to register more than one service created with [NewDynamicService].
 //
 // Can be called multiple times and is not thread safe.
 func (r *ServiceRegistry) Register(services ...*Service) error {
 	var dups []string
 	for _, service := range services {
+		if service.IsDynamic() {
+			if service.Name != "" {
+				return fmt.Errorf("tried to register a dynamic service with name %q", service.Name)
+			}
+			if r.dynamicService != nil {
+				return errors.New("dynamic service already registered")
+			}
+			r.dynamicService = service
+			continue
+		}
 		if service.Name == "" {
 			return fmt.Errorf("tried to register a service with no name")
 		}
@@ -266,7 +297,8 @@ func (r *ServiceRegistry) Register(services ...*Service) error {
 }
 
 // Register one or more service.
-// Panics if duplicate operations were registered with the same name or when trying to register a service with no name.
+// Panics if duplicate operations were registered with the same name, when trying to register a service with no name, or
+// when trying to register more than one service created with [NewDynamicService].
 //
 // Can be called multiple times and is not thread safe.
 func (r *ServiceRegistry) MustRegister(services ...*Service) {
@@ -286,7 +318,7 @@ func (s *ServiceRegistry) Use(middleware ...MiddlewareFunc) {
 
 // NewHandler creates a [Handler] that dispatches requests to registered operations based on their name.
 func (r *ServiceRegistry) NewHandler() (Handler, error) {
-	if len(r.services) == 0 {
+	if len(r.services) == 0 && r.dynamicService == nil {
 		return nil, errors.New("must register at least one service")
 	}
 	for _, service := range r.services {
@@ -294,15 +326,19 @@ func (r *ServiceRegistry) NewHandler() (Handler, error) {
 			return nil, fmt.Errorf("service %q has no operations registered", service.Name)
 		}
 	}
+	if s := r.dynamicService; s != nil && len(s.operations) == 0 && s.dynamicHandler == nil {
+		return nil, errors.New("dynamic service has no operations registered")
+	}
 
-	return &registryHandler{services: r.services, middlewares: r.middleware}, nil
+	return &registryHandler{services: r.services, dynamicService: r.dynamicService, middlewares: r.middleware}, nil
 }
 
 type registryHandler struct {
 	UnimplementedHandler
 
-	services    map[string]*Service
-	middlewares []MiddlewareFunc
+	services       map[string]*Service
+	dynamicService *Service
+	middlewares    []MiddlewareFunc
 }
 
 func (r *registryHandler) wrapHandler(ctx context.Context, handler OperationHandler[any, any]) (OperationHandler[any, any], error) {
@@ -318,6 +354,10 @@ func (r *registryHandler) wrapHandler(ctx context.Context, handler OperationHand
 
 func (r *registryHandler) resolve(service, operation string) (RegisterableOperation, error) {
 	s := r.services[service]
+	if s == nil {
+		// A named service takes precedence. An unknown operation in a named service does not reach the dynamic service.
+		s = r.dynamicService
+	}
 	if s == nil {
 		return nil, NewHandlerErrorf(HandlerErrorTypeNotFound, "service %q not found", service)
 	}

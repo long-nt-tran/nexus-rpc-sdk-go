@@ -350,3 +350,164 @@ func (r *inputRecorder) Start(ctx context.Context, input any, options StartOpera
 	*r.inputs = append(*r.inputs, input)
 	return r.OperationHandler.Start(ctx, input, options)
 }
+
+// TestDynamicServiceRouting checks that named services take precedence, that only unknown service names reach the
+// dynamic service, and that operation selection inside the dynamic service follows the same rules as a named service.
+func TestDynamicServiceRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		service                string
+		operation              string
+		namedHasDynamicOp      bool
+		registerDynamicService bool
+		dynamicHasDynamicOp    bool
+		// want is the handler that should receive the request, or "" for NOT_FOUND.
+		want string
+	}{
+		{name: "named service, named op", service: "tools", operation: "named", registerDynamicService: true, dynamicHasDynamicOp: true, want: "tools.named"},
+		{name: "named service, dynamic op", service: "tools", operation: "echo", namedHasDynamicOp: true, registerDynamicService: true, dynamicHasDynamicOp: true, want: "tools.dynamic"},
+		{name: "named service, unknown op does not reach dynamic service", service: "tools", operation: "echo", registerDynamicService: true, dynamicHasDynamicOp: true},
+		{name: "dynamic service, named op", service: "orders", operation: "named", registerDynamicService: true, dynamicHasDynamicOp: true, want: "dynamic.named"},
+		{name: "dynamic service, dynamic op", service: "orders", operation: "echo", registerDynamicService: true, dynamicHasDynamicOp: true, want: "dynamic.dynamic"},
+		{name: "dynamic service without dynamic op", service: "orders", operation: "echo", registerDynamicService: true},
+		{name: "no dynamic service", service: "orders", operation: "named"},
+	} {
+		for _, method := range []string{"start", "cancel"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				var calls []string
+				registry := NewServiceRegistry()
+
+				named := NewService("tools")
+				named.MustRegister(&callRecorder[int]{label: "tools.named", calls: &calls})
+				if tc.namedHasDynamicOp {
+					require.NoError(t, named.RegisterDynamic(&callRecorder[*LazyValue]{label: "tools.dynamic", calls: &calls}))
+				}
+				registry.MustRegister(named)
+
+				if tc.registerDynamicService {
+					dynamic := NewDynamicService()
+					dynamic.MustRegister(&callRecorder[int]{label: "dynamic.named", calls: &calls})
+					if tc.dynamicHasDynamicOp {
+						require.NoError(t, dynamic.RegisterDynamic(&callRecorder[*LazyValue]{label: "dynamic.dynamic", calls: &calls}))
+					}
+					registry.MustRegister(dynamic)
+				}
+
+				handler, err := registry.NewHandler()
+				require.NoError(t, err)
+				ctx := WithHandlerContext(context.Background(), HandlerInfo{Service: tc.service, Operation: tc.operation})
+				if method == "start" {
+					_, err = handler.StartOperation(ctx, tc.service, tc.operation, lv(t, 5), StartOperationOptions{})
+				} else {
+					err = handler.CancelOperation(ctx, tc.service, tc.operation, "token", CancelOperationOptions{})
+				}
+				if tc.want == "" {
+					var handlerErr *HandlerError
+					require.ErrorAs(t, err, &handlerErr)
+					require.Equal(t, HandlerErrorTypeNotFound, handlerErr.Type)
+					require.Empty(t, calls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []string{tc.want}, calls)
+			})
+		}
+	}
+}
+
+// callRecorder records its label for each start and cancel it receives.
+type callRecorder[I any] struct {
+	UnimplementedOperation[I, any]
+	label string
+	calls *[]string
+}
+
+func (*callRecorder[I]) Name() string { return "named" }
+
+func (r *callRecorder[I]) Start(context.Context, I, StartOperationOptions) (HandlerStartOperationResult[any], error) {
+	*r.calls = append(*r.calls, r.label)
+	return &HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+}
+
+func (r *callRecorder[I]) Cancel(context.Context, string, CancelOperationOptions) error {
+	*r.calls = append(*r.calls, r.label)
+	return nil
+}
+
+func TestServiceIsDynamic(t *testing.T) {
+	require.True(t, NewDynamicService().IsDynamic())
+	require.False(t, NewService("tools").IsDynamic())
+	// A missing name does not make a service dynamic.
+	require.False(t, NewService("").IsDynamic())
+	// A dynamic operation does not make its service dynamic.
+	service := NewService("tools")
+	require.NoError(t, service.RegisterDynamic(&dynamicEcho{}))
+	require.False(t, service.IsDynamic())
+}
+
+// TestDynamicServiceRegistration checks the registration rules for dynamic services.
+func TestDynamicServiceRegistration(t *testing.T) {
+	t.Run("dynamic service only", func(t *testing.T) {
+		dynamic := NewDynamicService()
+		require.NoError(t, dynamic.RegisterDynamic(&dynamicEcho{}))
+		registry := NewServiceRegistry()
+		require.NoError(t, registry.Register(dynamic))
+		_, err := registry.NewHandler()
+		require.NoError(t, err)
+	})
+
+	t.Run("second dynamic service fails", func(t *testing.T) {
+		registry := NewServiceRegistry()
+		require.NoError(t, registry.Register(NewDynamicService()))
+		require.EqualError(t, registry.Register(NewDynamicService()), "dynamic service already registered")
+	})
+
+	t.Run("dynamic service with a name fails", func(t *testing.T) {
+		dynamic := NewDynamicService()
+		dynamic.Name = "tools"
+		require.EqualError(t, NewServiceRegistry().Register(dynamic), `tried to register a dynamic service with name "tools"`)
+	})
+
+	t.Run("dynamic service without operations fails", func(t *testing.T) {
+		registry := NewServiceRegistry()
+		require.NoError(t, registry.Register(NewDynamicService()))
+		_, err := registry.NewHandler()
+		require.EqualError(t, err, "dynamic service has no operations registered")
+	})
+
+	t.Run("service with no name still fails", func(t *testing.T) {
+		require.EqualError(t, NewServiceRegistry().Register(NewService("")), "tried to register a service with no name")
+	})
+}
+
+type serviceRecorder struct {
+	UnimplementedOperation[*LazyValue, any]
+	services *[]string
+}
+
+func (r *serviceRecorder) Start(ctx context.Context, _ *LazyValue, _ StartOperationOptions) (HandlerStartOperationResult[any], error) {
+	*r.services = append(*r.services, ExtractHandlerInfo(ctx).Service)
+	return &HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+}
+
+// TestDynamicServiceMiddleware checks that middleware runs for the dynamic service, receives raw input, and that the
+// handler sees the requested service name.
+func TestDynamicServiceMiddleware(t *testing.T) {
+	var services []string
+	dynamic := NewDynamicService()
+	require.NoError(t, dynamic.RegisterDynamic(&serviceRecorder{services: &services}))
+	registry := NewServiceRegistry()
+	registry.MustRegister(dynamic)
+	var inputs []any
+	registry.Use(func(ctx context.Context, next OperationHandler[any, any]) (OperationHandler[any, any], error) {
+		return &inputRecorder{OperationHandler: next, inputs: &inputs}, nil
+	})
+	handler, err := registry.NewHandler()
+	require.NoError(t, err)
+	ctx := WithHandlerContext(context.Background(), HandlerInfo{Service: "orders", Operation: "create"})
+	_, err = handler.StartOperation(ctx, "orders", "create", lv(t, 1), StartOperationOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders"}, services)
+	require.Len(t, inputs, 1)
+	require.IsType(t, &LazyValue{}, inputs[0])
+}
